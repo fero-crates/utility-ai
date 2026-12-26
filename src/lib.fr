@@ -1,0 +1,245 @@
+//! Utility AI framework for colony sims and autonomous agents:
+//! - [`ResponseCurve`] scoring curves (linear, quadratic, logistic, inverse)
+//! - [`Scorer`] best-candidate selector with optional explainable [`DecisionTrace`]
+//! - [`ReservationTable`] concurrent job claim locking (prevents two agents claiming one task)
+//! - [`Hazard`] L0 emergency reflex dodge evaluation
+//!
+//! # Quick Start
+//! ```fero
+//! use utility_ai::{Hazard, ReservationTable, ResponseCurve, Scorer};
+//!
+//! let hunger_urgency = ResponseCurve::InverseLinear.eval(0.15);
+//! let mut scorer = Scorer::new();
+//! scorer.offer("eat", hunger_urgency * 400.0);
+//! scorer.offer("mine", 120.0);
+//! assert_eq!(scorer.best().map(|(k, _)| *k), Some("eat"));
+//!
+//! let mut locks = ReservationTable::new();
+//! assert!(locks.claim(1, 100));
+//! assert!(!locks.claim(2, 100));
+//!
+//! let h = Hazard::new(10.0, 10.0, 1.5);
+//! assert!(h.threatens(10.5, 10.0));
+//! ```
+
+#![deny(missing_docs)]
+
+/// Normalized response curve mapping an input in `0.0..=1.0` to a utility weight in `0.0..=1.0`.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum ResponseCurve {
+    /// Identity `x`.
+    Linear,
+    /// `1.0 - x` (higher urgency as resource drops toward zero).
+    InverseLinear,
+    /// `x * x` (gentle start, steep end).
+    Quadratic,
+    /// `(1.0 - x)^2` (sharp urgency spike near zero).
+    InverseQuadratic,
+    /// Smooth logistic curve with steepness `k` centered at `mid`.
+    Logistic {
+        /// Slope steepness (typical `6.0..12.0`).
+        k: f32,
+        /// Inflection midpoint in `0.0..=1.0`.
+        mid: f32,
+    },
+}
+
+impl ResponseCurve {
+    /// Evaluates the response curve for `x` clamped to `0.0..=1.0`.
+    pub fn eval(self, x: f32) -> f32 {
+        let t = x.clamp(0.0, 1.0);
+        match self {
+            ResponseCurve::Linear => t,
+            ResponseCurve::InverseLinear => 1.0 - t,
+            ResponseCurve::Quadratic => t * t,
+            ResponseCurve::InverseQuadratic => {
+                let inv = 1.0 - t;
+                inv * inv
+            }
+            ResponseCurve::Logistic { k, mid } => 1.0 / (1.0 + (-k * (t - mid)).exp()),
+        }
+    }
+}
+
+/// Explainable record of evaluated candidates and their scores.
+#[derive(Clone, Debug, Default)]
+pub struct DecisionTrace<T> {
+    /// Ranked `(candidate, score)` pairs from highest to lowest score.
+    pub ranked: Vec<(T, f32)>,
+}
+
+/// Picks the highest-scoring candidate job while optionally recording a [`DecisionTrace`].
+#[derive(Clone, Debug)]
+pub struct Scorer<T> {
+    best: Option<(T, f32)>,
+    trace: Option<Vec<(T, f32)>>,
+}
+
+impl<T> Default for Scorer<T> {
+    fn default() -> Scorer<T> {
+        Scorer::new()
+    }
+}
+
+impl<T> Scorer<T> {
+    /// Creates a fast best-only scorer with zero trace overhead.
+    pub fn new() -> Scorer<T> {
+        Scorer {
+            best: None,
+            trace: None,
+        }
+    }
+
+    /// Creates a scorer that records all positive offers for UI explainability.
+    pub fn with_trace() -> Scorer<T> {
+        Scorer {
+            best: None,
+            trace: Some(Vec::new()),
+        }
+    }
+
+    /// Offers a candidate `job` with utility `score` (non-positive scores are ignored).
+    pub fn offer(&mut self, job: T, score: f32)
+    where
+        T: Clone,
+    {
+        if score <= 0.0 {
+            return;
+        }
+        if let Some(tr) = &mut self.trace {
+            tr.push((job.clone(), score));
+        }
+        let better = match &self.best {
+            None => true,
+            Some((_, cur)) => score > *cur,
+        };
+        if better {
+            self.best = Some((job, score));
+        }
+    }
+
+    /// Returns a reference to the current winning `(candidate, score)`.
+    pub fn best(&self) -> Option<&(T, f32)> {
+        self.best.as_ref()
+    }
+
+    /// Consumes the scorer and returns the winning candidate, if any.
+    pub fn finish(self) -> Option<T> {
+        self.best.map(|(j, _)| j)
+    }
+
+    /// Consumes the scorer and returns the winning candidate plus its ranked trace.
+    pub fn finish_with_trace(self) -> (Option<T>, DecisionTrace<T>) {
+        let mut ranked = self.trace.unwrap_or_default();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+        (self.best.map(|(j, _)| j), DecisionTrace { ranked })
+    }
+}
+
+/// Lightweight concurrent task reservation table mapping `target_id -> agent_id`.
+#[derive(Clone, Debug, Default)]
+pub struct ReservationTable {
+    claims: Vec<(u64, u32)>,
+}
+
+impl ReservationTable {
+    /// Creates an empty reservation table.
+    pub fn new() -> ReservationTable {
+        ReservationTable { claims: Vec::new() }
+    }
+
+    /// Attempts to reserve `target` for `agent`. Returns `true` if acquired or already owned by
+    /// `agent`.
+    pub fn claim(&mut self, agent: u32, target: u64) -> bool {
+        if let Some(&(_, owner)) = self.claims.iter().find(|&&(t, _)| t == target) {
+            return owner == agent;
+        }
+        self.claims.push((target, agent));
+        true
+    }
+
+    /// Returns `true` if `target` is currently reserved by another agent.
+    pub fn is_claimed_by_other(&self, agent: u32, target: u64) -> bool {
+        self.claims
+            .iter()
+            .any(|&(t, owner)| t == target && owner != agent)
+    }
+
+    /// Releases all reservations held by `agent`.
+    pub fn release_agent(&mut self, agent: u32) {
+        self.claims.retain(|&(_, owner)| owner != agent);
+    }
+
+    /// Clears all reservations.
+    pub fn clear(&mut self) {
+        self.claims.clear();
+    }
+}
+
+/// Circular L0 emergency hazard zone (e.g. telegraphed boss barrage, lightning, acid burst).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Hazard {
+    /// World X coordinate of the hazard center.
+    pub x: f32,
+    /// World Y coordinate of the hazard center.
+    pub y: f32,
+    /// Danger radius in world tiles.
+    pub radius: f32,
+}
+
+impl Hazard {
+    /// Creates a new circular hazard zone.
+    pub fn new(x: f32, y: f32, radius: f32) -> Hazard {
+        Hazard { x, y, radius }
+    }
+
+    /// Returns `true` if position `(px, py)` lies inside this hazard zone.
+    pub fn threatens(&self, px: f32, py: f32) -> bool {
+        let dx = px - self.x;
+        let dy = py - self.y;
+        dx * dx + dy * dy <= self.radius * self.radius
+    }
+
+    /// Computes a unit escape vector away from the hazard center.
+    pub fn escape_dir(&self, px: f32, py: f32) -> (f32, f32) {
+        let dx = px - self.x;
+        let dy = py - self.y;
+        let len = (dx * dx + dy * dy).sqrt();
+        if len < 1e-4 {
+            (1.0, 0.0)
+        } else {
+            (dx / len, dy / len)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn curves_scorer_reservations_and_hazards() {
+        assert!(ResponseCurve::InverseQuadratic.eval(0.1) > 0.8);
+        assert!(ResponseCurve::Logistic { k: 10.0, mid: 0.5 }.eval(0.9) > 0.95);
+
+        let mut sc = Scorer::with_trace();
+        sc.offer("mine", 110.0);
+        sc.offer("repair", 320.0);
+        sc.offer("idle", 0.0);
+        let (win, tr) = sc.finish_with_trace();
+        assert_eq!(win, Some("repair"));
+        assert_eq!(tr.ranked.len(), 2);
+        assert_eq!(tr.ranked[0].0, "repair");
+
+        let mut rt = ReservationTable::new();
+        assert!(rt.claim(7, 42));
+        assert!(rt.is_claimed_by_other(8, 42));
+        rt.release_agent(7);
+        assert!(!rt.is_claimed_by_other(8, 42));
+
+        let hz = Hazard::new(5.0, 5.0, 2.0);
+        assert!(hz.threatens(6.0, 5.0));
+        assert!(!hz.threatens(8.0, 5.0));
+        assert_eq!(hz.escape_dir(7.0, 5.0), (1.0, 0.0));
+    }
+}

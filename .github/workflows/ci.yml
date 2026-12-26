@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Fero (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/fero-lang/fero/main/install.sh | sh
+          echo "$HOME/.fero/bin" >> "$GITHUB_PATH"
+      - name: Install Fero (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          irm https://raw.githubusercontent.com/fero-lang/fero/main/install.ps1 | iex
+          "$env:USERPROFILE\.fero\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Format
+        run: fero fmt --check
+      - name: Lint
+        run: fero check --all-targets -D warnings
+      - name: Test
+        run: fero test
+      - name: Web
+        run: fero check -D warnings --target js-wasm32
+      - name: Documentation
+        run: fero doc --no-deps -D warnings

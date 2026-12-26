@@ -1,0 +1,19 @@
+//! Benchmarks for `utility-ai`.
+
+use utility_ai::{ResponseCurve, Scorer};
+
+#[bench]
+fn bench_utility_scoring() {
+    let mut wins = 0usize;
+    for _ in 0..500 {
+        let mut sc = Scorer::new();
+        for i in 0..40usize {
+            let s = ResponseCurve::InverseLinear.eval(i as f32 / 40.0) * 300.0;
+            sc.offer(i, s);
+        }
+        if sc.finish() == Some(0) {
+            wins += 1;
+        }
+    }
+    assert_eq!(wins, 500);
+}
