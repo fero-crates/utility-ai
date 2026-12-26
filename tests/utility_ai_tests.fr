@@ -1,0 +1,101 @@
+//! Integration tests for `utility-ai`.
+
+use utility_ai::{Hazard, ReservationTable, ResponseCurve, Scorer};
+
+struct UniqueJob(u32);
+
+#[test]
+fn response_curves_cover_endpoints_and_nan() {
+    assert_eq!(ResponseCurve::Linear.eval(-0.5), 0.0);
+    assert_eq!(ResponseCurve::Linear.eval(0.5), 0.5);
+    assert_eq!(ResponseCurve::Linear.eval(1.5), 1.0);
+    assert_eq!(ResponseCurve::Linear.eval(f32::NAN), 0.0);
+
+    assert_eq!(ResponseCurve::InverseLinear.eval(0.0), 1.0);
+    assert_eq!(ResponseCurve::InverseLinear.eval(1.0), 0.0);
+
+    assert!((ResponseCurve::Quadratic.eval(0.5) - 0.25).abs() < 1e-6);
+    assert!(ResponseCurve::InverseQuadratic.eval(0.1) > 0.8);
+    assert!(ResponseCurve::Logistic { k: 10.0, mid: 0.5 }.eval(0.9) > 0.95);
+    assert!(ResponseCurve::Logistic { k: 10.0, mid: 0.5 }.eval(0.1) < 0.05);
+}
+
+#[test]
+fn scorer_supports_non_clone_jobs_and_rejects_nan() {
+    let mut fast = Scorer::new();
+    fast.offer(UniqueJob(1), f32::NAN);
+    fast.offer(UniqueJob(2), 10.0);
+    fast.offer(UniqueJob(3), 25.0);
+    fast.offer(UniqueJob(4), f32::INFINITY);
+    assert_eq!(fast.best().map(|(j, _)| j.0), Some(3));
+    assert_eq!(fast.finish().map(|j| j.0), Some(3));
+
+    let mut traced = Scorer::with_trace();
+    traced.offer(UniqueJob(10), 50.0);
+    traced.offer(UniqueJob(20), 120.0);
+    traced.offer(UniqueJob(30), f32::NAN);
+    let trace = traced.into_trace();
+    assert_eq!(trace.ranked.len(), 2);
+    assert_eq!(trace.ranked[0].0.0, 20);
+    assert_eq!(trace.ranked[1].0.0, 10);
+}
+
+#[test]
+fn scorer_with_trace_ranks_candidates_and_breaks_ties_stably() {
+    let mut sc = Scorer::with_trace();
+    sc.offer("mine", 110.0);
+    sc.offer("repair", 320.0);
+    sc.offer("idle", 0.0);
+    sc.offer("patrol", 320.0);
+    let (win, tr) = sc.finish_with_trace();
+    assert_eq!(win, Some("repair"));
+    assert_eq!(tr.ranked.len(), 3);
+    assert_eq!(tr.ranked[0].1, 320.0);
+    assert_eq!(tr.ranked[2].0, "mine");
+}
+
+#[test]
+fn reservation_table_claims_owners_and_releases() {
+    let mut rt = ReservationTable::new();
+    assert!(rt.is_empty());
+    assert_eq!(rt.len(), 0);
+
+    assert!(rt.claim(7, 42));
+    assert!(rt.claim(7, 42));
+    assert!(!rt.claim(8, 42));
+    assert_eq!(rt.owner(42), Some(7));
+    assert!(rt.is_claimed_by_other(8, 42));
+    assert!(!rt.is_claimed_by_other(7, 42));
+    assert!(!rt.is_claimed_by_other(8, 99));
+
+    assert!(rt.claim(7, 43));
+    assert!(rt.claim(8, 44));
+    assert_eq!(rt.len(), 3);
+
+    assert_eq!(rt.release_target(43), Some(7));
+    assert_eq!(rt.release_target(43), None);
+    assert_eq!(rt.len(), 2);
+
+    rt.release_agent(7);
+    assert_eq!(rt.owner(42), None);
+    assert!(!rt.is_claimed_by_other(8, 42));
+    assert_eq!(rt.owner(44), Some(8));
+    assert_eq!(rt.len(), 1);
+
+    rt.clear();
+    assert!(rt.is_empty());
+}
+
+#[test]
+fn hazard_threatens_and_escape_dir() {
+    let hz = Hazard::new(5.0, 5.0, 2.0);
+    assert!(hz.threatens(6.0, 5.0));
+    assert!(hz.threatens(7.0, 5.0));
+    assert!(!hz.threatens(8.0, 5.0));
+    assert_eq!(hz.escape_dir(7.0, 5.0), (1.0, 0.0));
+    assert_eq!(hz.escape_dir(5.0, 5.0), (1.0, 0.0));
+
+    let neg = Hazard::new(5.0, 5.0, -2.0);
+    assert_eq!(neg.radius, 0.0);
+    assert!(!neg.threatens(5.5, 5.0));
+}

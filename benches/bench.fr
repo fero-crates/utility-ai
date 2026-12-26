@@ -1,6 +1,6 @@
 //! Benchmarks for `utility-ai`.
 
-use utility_ai::{ResponseCurve, Scorer};
+use utility_ai::{ReservationTable, ResponseCurve, Scorer};
 
 #[bench]
 fn bench_utility_scoring() {
@@ -16,4 +16,21 @@ fn bench_utility_scoring() {
         }
     }
     assert_eq!(wins, 500);
+}
+
+#[bench]
+fn bench_reservation_contention() {
+    let mut table = ReservationTable::new();
+    let mut acquired = 0usize;
+    for agent in 0..500u32 {
+        let target = (agent % 128) as u64;
+        if !table.is_claimed_by_other(agent, target) && table.claim(agent, target) {
+            acquired += 1;
+        }
+    }
+    assert_eq!(acquired, 128);
+    for agent in 0..128u32 {
+        table.release_agent(agent);
+    }
+    assert!(table.is_empty());
 }

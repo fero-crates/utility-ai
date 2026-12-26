@@ -5,6 +5,7 @@
 //! - [`Hazard`] L0 emergency reflex dodge evaluation
 //!
 //! # Quick Start
+//!
 //! ```fero
 //! use utility_ai::{Hazard, ReservationTable, ResponseCurve, Scorer};
 //!
@@ -24,7 +25,19 @@
 
 #![deny(missing_docs)]
 
+use std::collections::HashMap;
+
 /// Normalized response curve mapping an input in `0.0..=1.0` to a utility weight in `0.0..=1.0`.
+///
+/// # Examples
+///
+/// ```fero
+/// use utility_ai::ResponseCurve;
+///
+/// let urgency = ResponseCurve::InverseQuadratic.eval(0.2);
+/// assert!((urgency - 0.64).abs() < 1e-5);
+/// assert_eq!(ResponseCurve::Linear.eval(f32::NAN), 0.0);
+/// ```
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub enum ResponseCurve {
     /// Identity `x`.
@@ -46,7 +59,12 @@ pub enum ResponseCurve {
 
 impl ResponseCurve {
     /// Evaluates the response curve for `x` clamped to `0.0..=1.0`.
+    ///
+    /// Returns `0.0` for `NaN` inputs or non-finite logistic parameters.
     pub fn eval(self, x: f32) -> f32 {
+        if x.is_nan() {
+            return 0.0;
+        }
         let t = x.clamp(0.0, 1.0);
         match self {
             ResponseCurve::Linear => t,
@@ -56,7 +74,12 @@ impl ResponseCurve {
                 let inv = 1.0 - t;
                 inv * inv
             }
-            ResponseCurve::Logistic { k, mid } => 1.0 / (1.0 + (-k * (t - mid)).exp()),
+            ResponseCurve::Logistic { k, mid } => {
+                if !k.is_finite() || !mid.is_finite() {
+                    return 0.0;
+                }
+                1.0 / (1.0 + (-k * (t - mid)).exp())
+            }
         }
     }
 }
@@ -68,11 +91,38 @@ pub struct DecisionTrace<T> {
     pub ranked: Vec<(T, f32)>,
 }
 
+#[derive(Clone, Debug)]
+enum ScorerMode<T> {
+    Fast {
+        best: Option<(T, f32)>,
+    },
+    Traced {
+        entries: Vec<(T, f32)>,
+        best_idx: Option<usize>,
+    },
+}
+
 /// Picks the highest-scoring candidate job while optionally recording a [`DecisionTrace`].
+///
+/// Non-positive and non-finite scores (`<= 0.0`, `NaN`, `±infinity`) are ignored.
+///
+/// # Examples
+///
+/// ```fero
+/// use utility_ai::Scorer;
+///
+/// let mut scorer = Scorer::with_trace();
+/// scorer.offer("harvest", 80.0);
+/// scorer.offer("extinguish_fire", 350.0);
+/// scorer.offer("broken_score", f32::NAN);
+///
+/// let (winner, trace) = scorer.finish_with_trace();
+/// assert_eq!(winner, Some("extinguish_fire"));
+/// assert_eq!(trace.ranked.len(), 2);
+/// ```
 #[derive(Clone, Debug)]
 pub struct Scorer<T> {
-    best: Option<(T, f32)>,
-    trace: Option<Vec<(T, f32)>>,
+    mode: ScorerMode<T>,
 }
 
 impl<T> Default for Scorer<T> {
@@ -82,92 +132,168 @@ impl<T> Default for Scorer<T> {
 }
 
 impl<T> Scorer<T> {
-    /// Creates a fast best-only scorer with zero trace overhead.
+    /// Creates a fast best-only scorer with zero trace allocation overhead.
     pub fn new() -> Scorer<T> {
         Scorer {
-            best: None,
-            trace: None,
+            mode: ScorerMode::Fast { best: None },
         }
     }
 
-    /// Creates a scorer that records all positive offers for UI explainability.
+    /// Creates a scorer that records all finite positive offers for UI explainability.
     pub fn with_trace() -> Scorer<T> {
         Scorer {
-            best: None,
-            trace: Some(Vec::new()),
+            mode: ScorerMode::Traced {
+                entries: Vec::new(),
+                best_idx: None,
+            },
         }
     }
 
-    /// Offers a candidate `job` with utility `score` (non-positive scores are ignored).
-    pub fn offer(&mut self, job: T, score: f32)
-    where
-        T: Clone,
-    {
-        if score <= 0.0 {
+    /// Offers a candidate `job` with utility `score`.
+    ///
+    /// Scores that are non-finite (`NaN`, `±infinity`) or `<= 0.0` are ignored.
+    pub fn offer(&mut self, job: T, score: f32) {
+        if !score.is_finite() || score <= 0.0 {
             return;
         }
-        if let Some(tr) = &mut self.trace {
-            tr.push((job.clone(), score));
-        }
-        let better = match &self.best {
-            None => true,
-            Some((_, cur)) => score > *cur,
-        };
-        if better {
-            self.best = Some((job, score));
+        match &mut self.mode {
+            ScorerMode::Fast { best } => {
+                let better = best.as_ref().is_none_or(|(_, cur)| score > *cur);
+                if better {
+                    *best = Some((job, score));
+                }
+            }
+            ScorerMode::Traced { entries, best_idx } => {
+                let idx = entries.len();
+                let better = best_idx.is_none_or(|bi| score > entries[bi].1);
+                entries.push((job, score));
+                if better {
+                    *best_idx = Some(idx);
+                }
+            }
         }
     }
 
     /// Returns a reference to the current winning `(candidate, score)`.
     pub fn best(&self) -> Option<&(T, f32)> {
-        self.best.as_ref()
+        match &self.mode {
+            ScorerMode::Fast { best } => best.as_ref(),
+            ScorerMode::Traced { entries, best_idx } => best_idx.map(|i| &entries[i]),
+        }
     }
 
     /// Consumes the scorer and returns the winning candidate, if any.
     pub fn finish(self) -> Option<T> {
-        self.best.map(|(j, _)| j)
+        match self.mode {
+            ScorerMode::Fast { best } => best.map(|(j, _)| j),
+            ScorerMode::Traced {
+                mut entries,
+                best_idx,
+            } => best_idx.map(|i| entries.swap_remove(i).0),
+        }
     }
 
-    /// Consumes the scorer and returns the winning candidate plus its ranked trace.
-    pub fn finish_with_trace(self) -> (Option<T>, DecisionTrace<T>) {
-        let mut ranked = self.trace.unwrap_or_default();
-        ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
-        (self.best.map(|(j, _)| j), DecisionTrace { ranked })
+    /// Consumes the scorer and returns its ranked [`DecisionTrace`] (empty if created with
+    /// [`Scorer::new`]).
+    pub fn into_trace(self) -> DecisionTrace<T> {
+        match self.mode {
+            ScorerMode::Fast { .. } => DecisionTrace { ranked: Vec::new() },
+            ScorerMode::Traced { mut entries, .. } => {
+                entries.sort_by(|a, b| b.1.total_cmp(&a.1));
+                DecisionTrace { ranked: entries }
+            }
+        }
+    }
+
+    /// Consumes the scorer and returns the winning candidate plus its ranked [`DecisionTrace`].
+    pub fn finish_with_trace(self) -> (Option<T>, DecisionTrace<T>)
+    where
+        T: Clone,
+    {
+        match self.mode {
+            ScorerMode::Fast { best } => {
+                (best.map(|(j, _)| j), DecisionTrace { ranked: Vec::new() })
+            }
+            ScorerMode::Traced {
+                mut entries,
+                best_idx,
+            } => {
+                let winner = best_idx.map(|i| entries[i].0.clone());
+                entries.sort_by(|a, b| b.1.total_cmp(&a.1));
+                (winner, DecisionTrace { ranked: entries })
+            }
+        }
     }
 }
 
-/// Lightweight concurrent task reservation table mapping `target_id -> agent_id`.
+/// Concurrent task reservation table mapping `target_id -> agent_id` in O(1) average time.
+///
+/// # Examples
+///
+/// ```fero
+/// use utility_ai::ReservationTable;
+///
+/// let mut table = ReservationTable::new();
+/// assert!(table.claim(1, 500));
+/// assert!(table.is_claimed_by_other(2, 500));
+/// assert_eq!(table.owner(500), Some(1));
+/// assert_eq!(table.release_target(500), Some(1));
+/// assert!(table.is_empty());
+/// ```
 #[derive(Clone, Debug, Default)]
 pub struct ReservationTable {
-    claims: Vec<(u64, u32)>,
+    claims: HashMap<u64, u32>,
 }
 
 impl ReservationTable {
     /// Creates an empty reservation table.
     pub fn new() -> ReservationTable {
-        ReservationTable { claims: Vec::new() }
+        ReservationTable {
+            claims: HashMap::new(),
+        }
     }
 
-    /// Attempts to reserve `target` for `agent`. Returns `true` if acquired or already owned by
-    /// `agent`.
+    /// Returns the number of active target reservations.
+    pub fn len(&self) -> usize {
+        self.claims.len()
+    }
+
+    /// Returns `true` if no targets are currently reserved.
+    pub fn is_empty(&self) -> bool {
+        self.claims.is_empty()
+    }
+
+    /// Attempts to reserve `target` for `agent`.
+    ///
+    /// Returns `true` if `target` was newly acquired or is already owned by `agent`.
     pub fn claim(&mut self, agent: u32, target: u64) -> bool {
-        if let Some(&(_, owner)) = self.claims.iter().find(|&&(t, _)| t == target) {
+        if let Some(&owner) = self.claims.get(&target) {
             return owner == agent;
         }
-        self.claims.push((target, agent));
+        self.claims.insert(target, agent);
         true
+    }
+
+    /// Returns the agent currently owning `target`, if reserved.
+    pub fn owner(&self, target: u64) -> Option<u32> {
+        self.claims.get(&target).copied()
     }
 
     /// Returns `true` if `target` is currently reserved by another agent.
     pub fn is_claimed_by_other(&self, agent: u32, target: u64) -> bool {
         self.claims
-            .iter()
-            .any(|&(t, owner)| t == target && owner != agent)
+            .get(&target)
+            .is_some_and(|&owner| owner != agent)
+    }
+
+    /// Releases the reservation on `target`, returning its previous owner if any.
+    pub fn release_target(&mut self, target: u64) -> Option<u32> {
+        self.claims.remove(&target)
     }
 
     /// Releases all reservations held by `agent`.
     pub fn release_agent(&mut self, agent: u32) {
-        self.claims.retain(|&(_, owner)| owner != agent);
+        self.claims.retain(|_, owner| *owner != agent);
     }
 
     /// Clears all reservations.
@@ -177,35 +303,63 @@ impl ReservationTable {
 }
 
 /// Circular L0 emergency hazard zone (e.g. telegraphed boss barrage, lightning, acid burst).
+///
+/// # Examples
+///
+/// ```fero
+/// use utility_ai::Hazard;
+///
+/// let fire = Hazard::new(10.0, 10.0, 2.0);
+/// assert!(fire.threatens(11.0, 10.0));
+/// assert_eq!(fire.escape_dir(11.0, 10.0), (1.0, 0.0));
+/// ```
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct Hazard {
     /// World X coordinate of the hazard center.
     pub x: f32,
     /// World Y coordinate of the hazard center.
     pub y: f32,
-    /// Danger radius in world tiles.
+    /// Danger radius in world tiles (clamped to `>= 0.0` by [`Hazard::new`]).
     pub radius: f32,
 }
 
 impl Hazard {
-    /// Creates a new circular hazard zone.
+    /// Creates a new circular hazard zone, clamping negative or non-finite `radius` to `0.0`.
     pub fn new(x: f32, y: f32, radius: f32) -> Hazard {
+        let radius = if radius.is_finite() {
+            radius.max(0.0)
+        } else {
+            0.0
+        };
         Hazard { x, y, radius }
     }
 
-    /// Returns `true` if position `(px, py)` lies inside this hazard zone.
+    /// Returns `true` if position `(px, py)` lies inside or on the boundary of this hazard zone.
+    ///
+    /// Returns `false` if `self.radius < 0.0` or any coordinate/radius is non-finite.
     pub fn threatens(&self, px: f32, py: f32) -> bool {
+        if !self.x.is_finite()
+            || !self.y.is_finite()
+            || !self.radius.is_finite()
+            || self.radius < 0.0
+            || !px.is_finite()
+            || !py.is_finite()
+        {
+            return false;
+        }
         let dx = px - self.x;
         let dy = py - self.y;
         dx * dx + dy * dy <= self.radius * self.radius
     }
 
     /// Computes a unit escape vector away from the hazard center.
+    ///
+    /// Falls back to `(1.0, 0.0)` if `(px, py)` coincides with the hazard center or is non-finite.
     pub fn escape_dir(&self, px: f32, py: f32) -> (f32, f32) {
         let dx = px - self.x;
         let dy = py - self.y;
         let len = (dx * dx + dy * dy).sqrt();
-        if len < 1e-4 {
+        if !len.is_finite() || len < 1e-4 {
             (1.0, 0.0)
         } else {
             (dx / len, dy / len)
@@ -218,28 +372,53 @@ mod tests {
     use super::*;
 
     #[test]
-    fn curves_scorer_reservations_and_hazards() {
-        assert!(ResponseCurve::InverseQuadratic.eval(0.1) > 0.8);
-        assert!(ResponseCurve::Logistic { k: 10.0, mid: 0.5 }.eval(0.9) > 0.95);
-
+    fn scorer_rejects_nan_and_non_finite_scores() {
         let mut sc = Scorer::with_trace();
-        sc.offer("mine", 110.0);
-        sc.offer("repair", 320.0);
-        sc.offer("idle", 0.0);
+        sc.offer("nan", f32::NAN);
+        sc.offer("pos_inf", f32::INFINITY);
+        sc.offer("neg_inf", f32::NEG_INFINITY);
+        sc.offer("zero", 0.0);
+        sc.offer("neg", -10.0);
+        sc.offer("valid", 42.0);
         let (win, tr) = sc.finish_with_trace();
-        assert_eq!(win, Some("repair"));
-        assert_eq!(tr.ranked.len(), 2);
-        assert_eq!(tr.ranked[0].0, "repair");
+        assert_eq!(win, Some("valid"));
+        assert_eq!(tr.ranked.len(), 1);
+        assert_eq!(tr.ranked[0].0, "valid");
+    }
 
-        let mut rt = ReservationTable::new();
-        assert!(rt.claim(7, 42));
-        assert!(rt.is_claimed_by_other(8, 42));
-        rt.release_agent(7);
-        assert!(!rt.is_claimed_by_other(8, 42));
+    #[test]
+    fn response_curve_handles_nan_and_infinities() {
+        for curve in [
+            ResponseCurve::Linear,
+            ResponseCurve::InverseLinear,
+            ResponseCurve::Quadratic,
+            ResponseCurve::InverseQuadratic,
+            ResponseCurve::Logistic { k: 8.0, mid: 0.5 },
+        ] {
+            assert_eq!(curve.eval(f32::NAN), 0.0);
+            assert!(curve.eval(f32::INFINITY).is_finite());
+            assert!(curve.eval(f32::NEG_INFINITY).is_finite());
+        }
+        assert_eq!(
+            ResponseCurve::Logistic {
+                k: f32::NAN,
+                mid: 0.5,
+            }
+            .eval(0.5),
+            0.0
+        );
+    }
 
-        let hz = Hazard::new(5.0, 5.0, 2.0);
-        assert!(hz.threatens(6.0, 5.0));
-        assert!(!hz.threatens(8.0, 5.0));
-        assert_eq!(hz.escape_dir(7.0, 5.0), (1.0, 0.0));
+    #[test]
+    fn hazard_clamps_negative_radius() {
+        let hz = Hazard::new(0.0, 0.0, -5.0);
+        assert_eq!(hz.radius, 0.0);
+        assert!(!hz.threatens(1.0, 0.0));
+        let manual = Hazard {
+            x: 0.0,
+            y: 0.0,
+            radius: -3.0,
+        };
+        assert!(!manual.threatens(0.0, 0.0));
     }
 }

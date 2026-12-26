@@ -1,0 +1,71 @@
+//! Simulates a colony tick with utility scoring, task reservations, and L0 hazard evasion.
+//!
+//! Run with `fero run --example colony_tick`.
+
+use utility_ai::{Hazard, ReservationTable, ResponseCurve, Scorer};
+
+struct Colonist {
+    id: u32,
+    name: &'static str,
+    x: f32,
+    y: f32,
+    satiety: f32,
+}
+
+fn main() {
+    let colonists = [
+        Colonist {
+            id: 1,
+            name: "Ada",
+            x: 10.5,
+            y: 10.0,
+            satiety: 0.7,
+        },
+        Colonist {
+            id: 2,
+            name: "Bram",
+            x: 2.0,
+            y: 3.0,
+            satiety: 0.15,
+        },
+        Colonist {
+            id: 3,
+            name: "Cora",
+            x: 4.0,
+            y: 3.0,
+            satiety: 0.20,
+        },
+    ];
+
+    let hazard = Hazard::new(10.0, 10.0, 2.0);
+    let mut locks = ReservationTable::new();
+    let meal_station_id = 100u64;
+    let ore_vein_id = 200u64;
+
+    for c in &colonists {
+        // L0 reflex: dodge immediate hazards before utility deliberation.
+        if hazard.threatens(c.x, c.y) {
+            let (dx, dy) = hazard.escape_dir(c.x, c.y);
+            println!("{} dodges hazard along ({:.2}, {:.2})", c.name, dx, dy);
+            continue;
+        }
+
+        let mut scorer = Scorer::with_trace();
+        if !locks.is_claimed_by_other(c.id, meal_station_id) {
+            let hunger = ResponseCurve::InverseQuadratic.eval(c.satiety);
+            scorer.offer(("eat", meal_station_id), hunger * 400.0);
+        }
+        if !locks.is_claimed_by_other(c.id, ore_vein_id) {
+            scorer.offer(("mine", ore_vein_id), 140.0);
+        }
+        scorer.offer(("patrol", 0), 40.0);
+
+        let (winner, trace) = scorer.finish_with_trace();
+        if let Some((task, target)) = winner {
+            if target != 0 {
+                locks.claim(c.id, target);
+            }
+            println!("{} chooses `{}` (trace: {:?})", c.name, task, trace.ranked);
+        }
+    }
+}

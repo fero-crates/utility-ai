@@ -1,11 +1,9 @@
 [package]
 name = "utility-ai"
-version = "0.1.0"
+version = "0.1.1"
 description = "Utility AI scoring curves, concurrent task reservation locks, L0 reflex hazard avoidance, and explainable decision traces for colony sims"
 license = "MIT"
 repository = "https://github.com/fero-crates/utility-ai"
 authors = ["Fero Contributors"]
 categories = ["game-development", "algorithms"]
 keywords = ["utility-ai", "ai", "colony-sim", "scheduling", "steering"]
-
-[dependencies]
